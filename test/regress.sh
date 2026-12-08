@@ -57,6 +57,7 @@
 #   29. Relative URLs: resolved like in .gitmodules
 #   30. versions: the upstream versions an entry can take
 #   31. pull names the versions: synced-tag
+#   32. git worktree: this repository a worktree; mappings to a worktree
 #
 # Adding a test: put it into the section it belongs to, or add a new
 # section at the end that starts with 'section' and 'cd "$T"'.
@@ -109,8 +110,9 @@ stamp=\$(mktemp "$T/stamps/XXXXXX")
 rc=\$?
 top=\$("$REAL_GIT" rev-parse --show-toplevel 2>/dev/null)
 gd=\$("$REAL_GIT" rev-parse --absolute-git-dir 2>/dev/null)
+common=\${gd%/worktrees/*}      # a linked worktree: the git dir of its repository
 find "$T" \\( -path "$T/stamps" -o -path "$T/cache*" -o -path "$T/home" \\
-    \${top:+-o -path "\$top"} \${gd:+-o -path "\$gd"} \\
+    \${top:+-o -path "\$top"} \${common:+-o -path "\$common"} \\
     -o -type f -path "$T/*" ! -path "$T/*/*" \\) -prune -o \\
     -newer "\$stamp" ! -path "$T" -print > "\$stamp.new"
 while read -r f; do echo "filesync \$*: \$f"; done < "\$stamp.new" >> "$T/foreign-writes"
@@ -3674,6 +3676,65 @@ check "log.follow: pull and its message too" \
   "$(git filesync pull a.c | head -1 | hx) $(grep -c '^- ' .git/FILESYNC_MSG)" "a.c: synced (X -> X, 2 commits) 2"
 git config --global --unset log.follow
 git reset -q --hard
+
+# =============================================================================
+section "32. git worktree: this repository a worktree; mappings to a worktree"
+# =============================================================================
+
+# this repository: s32-wt, a linked worktree of s32
+cd "$T" && git init -q m32 && (cd m32 && echo v1 > f && git add f && git commit -qm v1)
+new_repo s32 && git worktree add -q ../s32-wt -b work 2>/dev/null && cd ../s32-wt
+quiet git filesync add ../m32 f
+check "worktree: add stages" "$(git diff --cached --name-only | oneline)" ".git-filesync f "
+GD32=$(git rev-parse --absolute-git-dir)
+check "worktree: the proposal in its own git dir" \
+  "$(ls "$GD32" | grep -E '^(SQUASH|FILESYNC)_MSG$' | oneline)" "FILESYNC_MSG SQUASH_MSG "
+git commit -q --no-edit
+check "worktree: git commit there takes it" "$(git log -1 --format=%s | cut -c1-11)" "[filesync] "
+(cd ../m32 && echo v2 > f && git commit -qam v2)
+check "worktree: status" "$(st)" "P"
+quiet pullc f
+check "worktree: pull" "$(cat f) $(st)" "v2 "
+check "the main worktree untouched" "$(git -C ../s32 status --porcelain) $(ls ../s32)" " "
+quiet git filesync hooks install
+check "worktree: hooks in the repository's hooks dir, for all its worktrees" \
+  "$(cd ../s32 && git filesync hooks | grep -c ': installed')" "2"
+quiet git filesync source map "$TURL/m32" ../m32
+check "worktree: source map in the repository's config" \
+  "$(git -C ../s32 config --local --get-regexp '^filesync\.' | lines)" "1"
+quiet git filesync source map "$TURL/m32" --unset
+
+# a mapping to u32-wt, a worktree of u32 with branch feature checked out:
+# the branch of the entry is synced, from the refs the worktrees share
+cd "$T" && git init -q u32 && cd u32
+echo main1 > g && git add g && git commit -qm main1
+git worktree add -q ../u32-wt -b feature 2>/dev/null
+(cd ../u32-wt && echo feat1 > g && git commit -qam feat1)
+cd "$T/s32-wt"
+quiet git filesync source map file:///nowhere/u32 ../u32-wt
+addc -b main file:///nowhere/u32 g
+addc -b feature -p g file:///nowhere/u32 g2
+check "mapped worktree: each entry its branch" "$(cat g g2 | oneline)" "main1 feat1 "
+(cd ../u32 && echo main2 > g && git commit -qam main2)
+(cd ../u32-wt && echo feat2 > g && git commit -qam feat2)
+check "mapped worktree: status" "$(git filesync status -s | cut -c1 | oneline)" "P P "
+check "mapped worktree: another branch checked out there - a warning" \
+  "$(git filesync pull g 2>&1 >/dev/null | grep -c 'has feature checked out')" "1"
+git commit -q --no-edit
+quiet pullc g2
+check "mapped worktree: pull" "$(cat g g2 | oneline)" "main2 feat2 "
+
+# Git LFS: the content from the store of the worktree's repository
+if git lfs version >/dev/null 2>&1; then
+  git lfs install --skip-repo >/dev/null
+  cd "$T" && git init -q l32 && cd l32
+  git lfs track d.bin >/dev/null && echo lfs1 > d.bin && git add . && git commit -qm lfs
+  git worktree add -q ../l32-wt -b other 2>/dev/null
+  cd "$T/s32-wt"
+  quiet git filesync source map file:///nowhere/l32 ../l32-wt
+  addc -b main file:///nowhere/l32 d.bin
+  check "mapped worktree: LFS content from its repository's store" "$(cat d.bin)" "lfs1"
+fi
 
 # =============================================================================
 section "Upstream repositories untouched"
