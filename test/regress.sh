@@ -3737,6 +3737,61 @@ if git lfs version >/dev/null 2>&1; then
 fi
 
 # =============================================================================
+section "33. PATH patterns; files of [dir] entries as PATH"
+# =============================================================================
+
+cd "$T" && git init -q m33
+(cd m33 && mkdir -p lib/sub src && echo a > a.c && echo b > b.h && echo x > lib/x.c \
+  && echo y > lib/y.h && echo z > lib/sub/z.c && echo q > src/q.c && echo br > 'br[1].c' \
+  && git add . && git commit -qm init)
+new_repo s33 && mkdir src
+for f in a.c b.h src/q.c 'br[1].c'; do quiet git filesync add ../m33 "$f"; done
+quiet git filesync add ../m33 lib && git commit -q --no-edit
+# set without a change shows the entries a PATH selects - one per entry
+ents() { git filesync set "$@" 2>&1 | sed "s/^git filesync set \([^ ]*\) .*/\1/; s/'//g" | oneline; }
+check "pattern: as in the shell, in the current directory only" "$(ents '*.c')" "a.c br[1].c "
+check "pattern: '**/' at any depth, entries and files of a [dir]" "$(ents '**/*.c')" \
+  "a.c br[1].c lib/ src/q.c "
+check "pattern: in a directory" "$(ents 'lib/*.c')" "lib/ "
+check "pattern: '**/' inside" "$(ents 'lib/**/z.c')" "lib/ "
+check "pattern: a matching directory stands for the entries below it" "$(ents 's*')" "src/q.c "
+check "pattern: ... also a directory in a [dir]" "$(ents 'lib/s*')" "lib/ "
+check "pattern: a [dir] entry matched as a directory" "$(ents 'l*/')" "lib/ "
+check "pattern: [...]" "$(ents '[ab].?')" "a.c b.h "
+check "pattern: relative to the current directory" "$(cd src && ents '*.c')" "q.c "
+check "pattern: '..' before it" "$(cd src && ents '../*.h')" "../b.h "
+check "pattern: several, an entry once" "$(ents '*.h' b.h 'lib/*')" "b.h lib/ "
+check "a PATH naming an entry is no pattern" "$(ents 'br[1].c')" "br[1].c "
+check "pattern matching no entry: error" "$( (git filesync status '*.z'; echo $?) 2>&1 | oneline)" \
+  "error: pathspec '*.z' did not match any entry 2 "
+check "pattern: not against other files here" \
+  "$(echo o > own.c && ents '*.c' && rm own.c)" "a.c br[1].c "
+
+# reading commands: files of a [dir] by pattern (only those)
+echo X >> lib/x.c && echo Y >> lib/y.h && echo A >> a.c
+check "diff PATTERN: the files it matches" "$(git filesync diff '**/*.c' -- --name-only | oneline)" \
+  "a.c lib/x.c "
+check "status PATTERN" "$(git filesync status -s 'lib/*.h')" "  M lib/  (not adaptable!)"
+check "versions PATTERN" "$(git filesync versions 'lib/*.c' | head -1)" "lib/: branch main of m33"
+check "restore PATTERN: only the files it matches" \
+  "$(git filesync restore 'lib/*.h' | grep -c restored | oneline; git status --porcelain lib | oneline)" \
+  "1  M lib/x.c "
+git checkout -q .
+
+# commands that change entries: whole entries only
+check "pull PATTERN" "$(git filesync pull '*.h')" "b.h: up to date"
+check "pattern matching only files of a [dir]: error" "$( (git filesync pull 'lib/*.c'; echo $?) 2>&1 | oneline)" \
+  "error: pathspec 'lib/*.c' did not match any entry (matches files in 'lib/' - give the whole entry) 2 "
+check "pattern matching entries: files of a [dir] left out" "$(git filesync unlink -n '**/*.c' | oneline)" \
+  "would unlink a.c would unlink br[1].c would unlink src/q.c "
+
+# files of a [dir] as PATH: also for set and versions, checked
+check "set FILE of a [dir]: shows the entry" "$(ents lib/sub/z.c)" "lib/ "
+check "set: a file not the entry's" "$(ents lib/own.c)" \
+  "error: lib/own.c is not linked (in the linked directory lib/, but not one of its files) "
+check "versions: a file not the entry's" "$(rc git filesync versions lib/own.c)" "2"
+
+# =============================================================================
 section "Upstream repositories untouched"
 check "no writes outside the repository git-filesync runs in" \
   "$(cat "$T/foreign-writes" 2>/dev/null)" ""

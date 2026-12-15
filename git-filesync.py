@@ -53,8 +53,9 @@ other changes - made by hand, or written with -W - stay unstaged.
 
 Commands (run inside the repository; without a command: status).
 PATH may be a file or a directory (= all linked files below it; a file in
-a [dir] entry: that entry - pull, set, rm, unlink take it whole); options
-follow the command. No command commits: they stage (restore: with -S), like
+a [dir] entry: that entry - pull, set, rm, unlink take it whole), or a
+pattern with * ? [ as in the shell, in the current directory ('*.c', any
+depth: '**/*.c'; quoted); options follow the command. No command commits: they stage (restore: with -S), like
 their git namesakes, and propose a commit message that a plain `git commit`
 offers (.git/SQUASH_MSG; a copy stays in .git/FILESYNC_MSG) - committing
 is up to you.
@@ -367,7 +368,7 @@ from dataclasses import dataclass, field, replace as dc_replace
 from typing import Optional
 from pathlib import Path, PureWindowsPath
 
-__version__ = "0.26.1"
+__version__ = "0.27.0"
 REGISTRY = ".git-filesync"
 EXIT_OK, EXIT_PENDING, EXIT_ERROR = 0, 1, 2
 EXIT_PIPE = 141           # output pipe closed early (128 + SIGPIPE, like git)
@@ -2935,14 +2936,57 @@ class Member(Link):
         pass                      # the [dir] entry records the base
 
 
-def select_links(repo, reg, paths, whole=False):
+class PathPattern:
+    """A PATH with * ? or [ (see select_links): a pattern as in the shell,
+    anchored at the current directory (glob_regex with a leading '/': '*'
+    and '?' don't match '/', any depth only with '**/'; a matching
+    directory stands for everything below it) - its leading directories
+    without wildcards name the directory it is matched below (also '..' or
+    an absolute path)."""
+
+    def __init__(self, repo, s):
+        self.text = s
+        s = s.replace("\\", "/") if os.name == "nt" else s
+        parts = s.split("/")
+        n = next(i for i, p in enumerate(parts) if is_tag_pattern(p))
+        self.base = repo.rel(repo.user_path("/".join(parts[:n]) or ("/" if n else ".")))
+        self.rx = glob_regex("/" + "/".join(parts[n:]))
+
+    def matches(self, rel, is_dir=False):
+        if rel == self.base or not is_below(rel, self.base):
+            return False
+        below = rel if self.base == "." else rel[len(self.base) + 1:]
+        return bool(self.rx.match(below + ("/" if is_dir else "")))
+
+
+def select_links(ctx, repo, reg, paths, whole=False, check=False):
     """Entries for the given files/directories (all entries if none given).
     A file of a [dir] entry (or a directory in it) selects that entry, its
     `only` naming which of its files; whole: for commands that change the
-    entry (pull, set, rm, unlink), which take whole entries only."""
+    entry (pull, set, rm, unlink), which take whole entries only. check:
+    such a file must be one at the entry's base (commands that don't
+    evaluate the entry check it themselves). A PATH with * ? or [ that
+    names neither an entry nor an existing file is a pattern (PathPattern):
+    it selects the entries it matches - and, unless whole, the files at the
+    base of [dir] entries it matches (see entry_files); one that matches
+    none is an error."""
     if not paths:
         return reg.links()
     found = {}
+
+    def take_file(rel, d):
+        if d not in found:
+            found[d] = DirLink(reg, d)
+            found[d].only = []
+        if found[d].only is not None:
+            found[d].only.append(rel)
+
+    def base_files(d):            # None: not known
+        try:
+            return set(entry_files(ctx, reg.entry(d)))
+        except FsError:
+            return None
+
     for s in paths:
         rel = repo.rel(repo.user_path(s))
         lk = reg.entry(rel)
@@ -2950,17 +2994,40 @@ def select_links(repo, reg, paths, whole=False):
             found[rel] = lk
             lk.only = None
             continue
+        if is_tag_pattern(s) and not os.path.lexists(repo.user_path(s)):
+            pat = PathPattern(repo, s)
+            hit = [lk for lk in reg.links() if pat.matches(lk.rel, lk.is_dir)]
+            for lk in hit:
+                found.setdefault(lk.rel, lk).only = None
+            in_dirs = {}          # the files it matches in [dir] entries
+            if not whole or not hit:
+                for d in reg.dirs:
+                    if d not in {lk.rel for lk in hit} and \
+                            (is_below(d, pat.base) or is_below(pat.base, d)):
+                        rels = sorted(r for r in base_files(d) or () if pat.matches(r))
+                        if rels:
+                            in_dirs[d] = rels
+            if not whole:
+                for d, rels in in_dirs.items():
+                    for r in rels:
+                        take_file(r, d)
+            if not hit and (whole or not in_dirs):
+                dirs = [f"'{shown_entry(repo, reg.entry(d))}'" for d in in_dirs]
+                raise FsError(f"pathspec '{s}' did not match any entry" + (
+                    f" (matches files in {', '.join(dirs)} - give the whole entry)"
+                    if dirs else ""))
+            continue
         inside = [d for d in reg.dirs if is_below(rel, d)]
         if inside:
             d = inside[0]
             if whole:
                 raise FsError(f"'{rel}' is in the linked directory '{shown(repo, d)}/' - "
                               f"give '{shown(repo, d)}' (the whole entry)")
-            if d not in found:
-                found[d] = DirLink(reg, d)
-                found[d].only = []
-            if found[d].only is not None:
-                found[d].only.append(rel)
+            files = base_files(d) if check else None
+            if files is not None and not reg.entry(d).unsynced and \
+                    not any(is_below(r, rel) for r in files):
+                raise FsError(not_linked_text(rel, reg.entry(d)))
+            take_file(rel, d)
             continue
         under = [lk for lk in reg.links() if rel == "." or lk.rel.startswith(rel + "/")]
         if not under:
@@ -4050,7 +4117,7 @@ def cmd_status(ctx, repo, args):
     """Like `git status`: exit code 0 unless --exit-code (1 = something to
     sync, a missing file or a change not allowed) or an error (2)."""
     reg = Registry(repo)
-    links = select_links(repo, reg, args.paths)
+    links = select_links(ctx, repo, reg, args.paths)
     gone = [] if args.paths else unlinked_states(repo, reg)
     if not links and not gone:
         if not args.short:
@@ -4960,7 +5027,7 @@ def cmd_pull(ctx, repo, args):
     if args.all:
         links = reg.links()
     elif args.files:
-        links = select_links(repo, reg, args.files, whole=True)
+        links = select_links(ctx, repo, reg, args.files, whole=True)
     else:
         raise FsError("specify file(s) or --all")
     if args.all and args.files:
@@ -5093,7 +5160,7 @@ def diff_pairs(ctx, repo, args):
     rc = EXIT_OK
     pairs = []
     reg = Registry(repo)
-    links = select_links(repo, reg, args.files)
+    links = select_links(ctx, repo, reg, args.files)
     check_target_args(args)
     prefetch(ctx, repo, links)
     states, files = [evaluate(ctx, repo, link) for link in links], []
@@ -5744,7 +5811,7 @@ def cmd_restore(ctx, repo, args):
     below = "head" if args.staged else "index"
     sides = (["index"] if args.staged else []) + (["worktree"] if worktree else [])
     rc, plans = EXIT_OK, []
-    for entry in select_links(repo, reg, args.files):
+    for entry in select_links(ctx, repo, reg, args.files):
         try:
             lower = layer_entry(repo, entry, below)
             # nothing synced anywhere: nothing to restore (only in the working
@@ -5998,7 +6065,7 @@ def dir_files(ctx, repo, links):
 
 def cmd_unlink(ctx, repo, args):
     reg = Registry(repo)
-    links = select_links(repo, reg, args.files, whole=True)
+    links = select_links(ctx, repo, reg, args.files, whole=True)
     for link in links:
         if args.dry_run:
             print(f"would unlink {link.shown_rel}")
@@ -6017,7 +6084,7 @@ def cmd_rm(ctx, repo, args):
     a file has uncommitted changes, unless -f; a committed adaptation is no
     reason to refuse. A file that is gone already is fine."""
     reg = Registry(repo)
-    entries = select_links(repo, reg, args.files, whole=True)
+    entries = select_links(ctx, repo, reg, args.files, whole=True)
     rc, links = dir_files(ctx, repo, entries)
     if rc:
         return rc
@@ -6232,11 +6299,12 @@ def cmd_set(ctx, repo, args):
         args.adaptable is not None or patterns
     reg = Registry(repo)
     if shows(args, args.files, changes, "the linked files or directories", "entries"):
-        for lk in reg.links() if args.list else select_links(repo, reg, args.files, whole=True):
+        for lk in reg.links() if args.list else select_links(ctx, repo, reg, args.files,
+                                                             check=True):
             print(set_command(repo, lk))
         return EXIT_OK
     reg.dry_run = args.dry_run
-    links = select_links(repo, reg, args.files, whole=True)
+    links = select_links(ctx, repo, reg, args.files, whole=True)
     if args.path and len(links) != 1:
         raise FsError("-p requires exactly one file or directory")
     if patterns and not all(lk.is_dir for lk in links):
@@ -6675,7 +6743,7 @@ def cmd_versions(ctx, repo, args):
     proposed commit message lists them) - marked: the one pull selects,
     the synced one."""
     reg = Registry(repo)
-    links = select_links(repo, reg, args.paths)
+    links = select_links(ctx, repo, reg, args.paths, check=True)
     if not links:
         print(f"no linked files ({REGISTRY} not found or empty)")
         return EXIT_OK

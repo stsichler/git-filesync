@@ -208,8 +208,10 @@ files; `pull` removes them).
 
 Entries don't overlap: no `[file]` or other `[dir]` inside a `[dir]`.
 Commands that change an entry – `pull`, `set`, `rm`, `unlink`, `mv` – take
-the whole directory; `status`, `diff`, `difftool` and `restore` also take
-files in it (a file of this repository there isn't linked: an error).
+the whole directory; `status`, `diff`, `difftool`, `restore`, `versions` and
+`set` without options also take files in it, also by pattern (a file of
+this repository there isn't linked: an error). `diff`, `difftool` and
+`restore` then act on those files only; the others show the whole entry.
 
 ## Commands
 
@@ -260,7 +262,12 @@ upstream as without it, refuses the same, and shows what would change.
 
 Without a command, `status` runs. `PATH` is a file or a directory (all
 linked files below it), relative to the current directory, as are the
-paths in the output. Options follow the command; its syntax shows all of
+paths in the output. A `PATH` with `*`, `?` or `[` is a pattern as in the
+shell, relative to the current directory: `'*.c'` only there, `'src/*.c'`
+only in `src`, `'**/*.c'` at any depth – unless it names an entry or an
+existing file. Quote it for the shell. It selects the entries it matches
+(a matching directory: all below it), never other files here; matching none
+is an error. Options follow the command; its syntax shows all of
 them, and `git filesync <command> -h` lists them. `--no-fetch`,
 `--remote` and `--color` are described only under [Common
 options](#common-options).
