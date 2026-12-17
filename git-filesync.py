@@ -55,7 +55,8 @@ Commands (run inside the repository; without a command: status).
 PATH may be a file or a directory (= all linked files below it; a file in
 a [dir] entry: that entry - pull, set, rm, unlink take it whole), or a
 pattern with * ? [ as in the shell, in the current directory ('*.c', any
-depth: '**/*.c'; quoted); options follow the command. No command commits: they stage (restore: with -S), like
+depth: '**/*.c'; quoted; '[[]' for a '[') - unless it names a linked
+file, as in git; options follow the command. No command commits: they stage (restore: with -S), like
 their git namesakes, and propose a commit message that a plain `git commit`
 offers (.git/SQUASH_MSG; a copy stays in .git/FILESYNC_MSG) - committing
 is up to you.
@@ -1415,11 +1416,12 @@ class Context:
 
     def __init__(self, args, repo=None):
         self.repo_top = repo.top if repo else None
-        # restore, diff of local changes and set of what doesn't change the
-        # upstream version (the patterns: the base tree) only need the synced
+        # restore, diff of local changes, the pre-commit check and set of what
+        # doesn't change the upstream version (the patterns: the base tree) only need the synced
         # versions, which never change (a blob missing in the cache is fetched
         # lazily): fetched only if the cache lacks the branch (lazy)
         offline = args.cmd in ("restore", "rm") or \
+            args.cmd == "hook" and args.name == "pre-commit" or \
             args.cmd in ("diff", "difftool") and not args.upstream or \
             args.cmd == "set" and not (args.source or args.branch or args.tag or args.path)
         no_fetch = getattr(args, "no_fetch", False)
@@ -1782,7 +1784,10 @@ class Repo:
         directory, '..' resolved by name; symlinks only in its directories,
         not the path itself (a linked file may be a symlink, as for git)."""
         p = Path(os.path.normpath(self.base / s))
-        return p.parent.resolve() / p.name if p.name else p.resolve()
+        try:
+            return p.parent.resolve() / p.name if p.name else p.resolve()
+        except OSError:       # older Python on Windows: * or ? in it (a pattern)
+            return p
 
     @staticmethod
     def names_dir(s):
@@ -2987,10 +2992,11 @@ def select_links(ctx, repo, reg, paths, whole=False, check=False):
     entry (pull, set, rm, unlink), which take whole entries only. check:
     such a file must be one at the entry's base (commands that don't
     evaluate the entry check it themselves). A PATH with * ? or [ that
-    names neither an entry nor an existing file is a pattern (PathPattern):
-    it selects the entries it matches - and, unless whole, the files at the
-    base of [dir] entries it matches (see entry_files); one that matches
-    none is an error."""
+    names neither an entry, an existing file nor a file at the base of a
+    [dir] entry is a pattern (PathPattern): it selects the entries it
+    matches - and the files at the base of [dir] entries it matches (see
+    entry_files); whole: those are left out, with a warning. One that
+    matches none is an error."""
     if not paths:
         return reg.links()
     found = {}
@@ -3015,30 +3021,34 @@ def select_links(ctx, repo, reg, paths, whole=False, check=False):
             found[rel] = lk
             lk.only = None
             continue
-        if is_tag_pattern(s) and not os.path.lexists(repo.user_path(s)):
+        inside = [d for d in reg.dirs if is_below(rel, d)]
+        # as git: taken as it is if it names something (also a file of a
+        # [dir] entry missing here), else a pattern ('[[]' for a '[')
+        if is_tag_pattern(s) and not os.path.lexists(repo.user_path(s)) and not (
+                inside and any(is_below(r, rel) for r in base_files(inside[0]) or ())):
             pat = PathPattern(repo, s)
             hit = [lk for lk in reg.links() if pat.matches(lk.rel, lk.is_dir)]
             for lk in hit:
                 found.setdefault(lk.rel, lk).only = None
             in_dirs = {}          # the files it matches in [dir] entries
-            if not whole or not hit:
-                for d in reg.dirs:
-                    if d not in {lk.rel for lk in hit} and \
-                            (is_below(d, pat.base) or is_below(pat.base, d)):
-                        rels = sorted(r for r in base_files(d) or () if pat.matches(r))
-                        if rels:
-                            in_dirs[d] = rels
+            for d in reg.dirs:
+                if d not in {lk.rel for lk in hit} and \
+                        (is_below(d, pat.base) or is_below(pat.base, d)):
+                    rels = sorted(r for r in base_files(d) or () if pat.matches(r))
+                    if rels:
+                        in_dirs[d] = rels
             if not whole:
                 for d, rels in in_dirs.items():
                     for r in rels:
                         take_file(r, d)
+            dirs = ", ".join(f"'{shown_entry(repo, reg.entry(d))}'" for d in in_dirs)
             if not hit and (whole or not in_dirs):
-                dirs = [f"'{shown_entry(repo, reg.entry(d))}'" for d in in_dirs]
                 raise FsError(f"pathspec '{s}' did not match any entry" + (
-                    f" (matches files in {', '.join(dirs)} - give the whole entry)"
-                    if dirs else ""))
+                    f" (matches files in {dirs} - give the whole entry)" if dirs else ""))
+            if whole and dirs:
+                warn(f"pathspec '{s}' also matches files in {dirs} - left out "
+                     "(give the whole entry)")
             continue
-        inside = [d for d in reg.dirs if is_below(rel, d)]
         if inside:
             d = inside[0]
             if whole:
@@ -3134,6 +3144,7 @@ class FileState:
     changed: bool = False     # upstream version differs from the base
     pending: bool = False     # something for pull to do
     violation: bool = False   # modified, but not adaptable
+    base_unavailable: bool = False  # a base couldn't be read: counted as modified
     once: Optional[str] = None  # pull --commit/-b/--tag: what is synced to, once
     target: Optional[str] = None    # ... and its revision
     once_tag: Optional[str] = None  # ... and the tag it goes through (see sync_tag)
@@ -3360,6 +3371,7 @@ def blob_matcher(repo, src, rel, blob, path, st):
         except BaseUnavailable as e:
             if str(e) not in st.warnings:
                 st.warnings.append(str(e))
+            st.base_unavailable = True
             return False
     return matches
 
@@ -5409,7 +5421,8 @@ def glob_regex(pattern):
         elif pat[i] == "[" and "]" in pat[i + 2:]:
             j = pat.index("]", i + 2)
             cls = pat[i + 1:j]
-            rx += "[" + ("^" + cls[1:] if cls.startswith("!") else cls).replace("\\", "\\\\") + "]"
+            rx += "[" + ("^" + cls[1:] if cls.startswith("!") else cls) \
+                .replace("\\", "\\\\").replace("[", "\\[") + "]"      # '[[]': a '['
             i = j + 1
         else:
             rx, i = rx + re.escape(pat[i]), i + 1
@@ -7092,10 +7105,9 @@ def registry_blobs(repo, revs):
 
 def registry_entries(repo, blob):
     """[(url, synced commit, refs, rel)] of the links in a version (blob id)
-    of .git-filesync (none if it isn't readable); refs: what the link
-    follows upstream, as ('branch' | 'tag', name) - its source's branch and,
-    if pinned, the tag it was synced through (synced-tag; else a tag that
-    isn't a pattern)."""
+    of .git-filesync (none if it isn't readable); refs: what others need
+    upstream to sync it, as ('branch' | 'tag', name) - a pinned tag; else
+    the source's branch, and for a tag pattern the tag it took (synced-tag)."""
     p = repo.git(["config", "--blob", blob, "--list", "-z"], check=False)
     if p.returncode:
         return []
@@ -7103,11 +7115,15 @@ def registry_entries(repo, blob):
     entries = []
     for rel, v in sorted(list(files.items()) + [(d + "/", v) for d, v in dirs.items()]):
         source = sources.get(v.get("source", ""), {})
-        url, tag = source.get("url"), v.get("synced-tag") or v.get("tag", "")
-        if url and v.get("commit"):
+        url, tag = source.get("url"), v.get("tag", "")
+        if not (url and v.get("commit")):
+            continue
+        if tag and not is_tag_pattern(tag):
+            refs = (("tag", tag),)            # pinned to it: the branch doesn't matter
+        else:
             refs = ((("branch", source["branch"]),) if source.get("branch") else ()) + \
-                ((("tag", tag),) if tag and not is_tag_pattern(tag) else ())
-            entries.append((url, v["commit"], refs, rel))
+                ((("tag", v["synced-tag"]),) if tag and v.get("synced-tag") else ())
+        entries.append((url, v["commit"], refs, rel))
     return entries
 
 
@@ -7164,10 +7180,12 @@ def commit_check(ctx, repo):
     """pre-commit: what a commit takes that isn't consistent - the
     .git-filesync of the index (an entry with an error of its own, e.g.
     overlapping others, or without its source) and its linked files there
-    (missing, or changed though not adaptable). Upstream as cached or mapped
-    (nothing fetched without need); what can't be judged without it (e.g.
-    the server not reachable) is left out - that's for the push check and
-    status. Warns on stderr; True if something was found."""
+    (missing, or changed though not adaptable). A missing file of a [file]
+    entry needs no upstream; otherwise upstream as cached or mapped (fetched
+    only what is missing, see Context); what can't be judged without it
+    (e.g. the server not reachable) is left out - that's for the push check
+    and status. Warns on stderr; True if something was found."""
+    MISSING = "missing (NOT ALLOWED: still linked)"
     found = []        # (rel as shown, text)
     try:
         staged = repo.registry("index")
@@ -7179,7 +7197,11 @@ def commit_check(ctx, repo):
         problem = registry_problem(repo, e)
         if problem:
             found.append((e.shown_rel, f"ERROR: {problem}"))
-        elif not e.unsynced:      # a new link: no base, nothing to compare
+        elif e.unsynced:          # a new link: no base, nothing to compare
+            continue
+        elif not e.is_dir and index_blob(repo, e.rel) is None:
+            found.append((e.rel, MISSING))
+        else:
             usable.add((e.rel, e.is_dir))
     # each as the working tree's entry sees the index (see local_state): an
     # entry the working tree doesn't have is left out
@@ -7197,8 +7219,8 @@ def commit_check(ctx, repo):
             members = [st]
         for m in members:
             if index_blob(repo, m.rel) is None:
-                found.append((m.rel, "missing (NOT ALLOWED: still linked)"))
-            elif not e.adaptable and m.index_adapted:
+                found.append((m.rel, MISSING))
+            elif not e.adaptable and m.index_adapted and not m.base_unavailable:
                 found.append((m.rel, "modified (NOT ALLOWED: not adaptable)"))
     for rel, text in found:
         print(f"filesync: {paint(rel, 'yellow', 'err')}: {paint(text, 'boldred', 'err')}",
@@ -7782,8 +7804,6 @@ def run(argv=None):
     args.for_upstream = getattr(args, "for_upstream", False)
     if args.cmd == "hook" and args.name in OLD_HOOKS:
         return EXIT_OK            # a hook of an older version: nothing to do
-    if args.cmd == "hook":        # pre-commit: as cached or mapped; pre-push asks the server
-        args.no_fetch = args.name == "pre-commit"
     try:
         try:
             repo = Repo()

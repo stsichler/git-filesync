@@ -3802,14 +3802,26 @@ git checkout -q .
 check "pull PATTERN" "$(git filesync pull '*.h')" "b.h: up to date"
 check "pattern matching only files of a [dir]: error" "$( (git filesync pull 'lib/*.c'; echo $?) 2>&1 | oneline)" \
   "error: pathspec 'lib/*.c' did not match any entry (matches files in 'lib/' - give the whole entry) 2 "
-check "pattern matching entries: files of a [dir] left out" "$(git filesync unlink -n '**/*.c' | oneline)" \
+check "pattern matching entries: files of a [dir] left out" "$(git filesync unlink -n '**/*.c' 2>/dev/null | oneline)" \
   "would unlink a.c would unlink br[1].c would unlink src/q.c "
+check "... with a warning" "$(git filesync unlink -n '**/*.c' 2>&1 >/dev/null)" \
+  "warning: pathspec '**/*.c' also matches files in 'lib/' - left out (give the whole entry)"
 
 # files of a [dir] as PATH: also for set and versions, checked
 check "set FILE of a [dir]: shows the entry" "$(ents lib/sub/z.c)" "lib/ "
 check "set: a file not the entry's" "$(ents lib/own.c)" \
   "error: lib/own.c is not linked (in the linked directory lib/, but not one of its files) "
 check "versions: a file not the entry's" "$(rc git filesync versions lib/own.c)" "2"
+
+# as in git, a PATH naming a file of a [dir] entry is no pattern, also if
+# the file is missing here; '[[]' matches a '[' (without a Python warning)
+(cd ../m33 && echo i > 'lib/[id].c' && git add . && git commit -qm id)
+quiet pullc lib
+rm 'lib/[id].c'
+check "a missing file of a [dir] with [ in its name: no pattern" \
+  "$(git filesync status -s 'lib/[id].c' 2>&1)" "  D lib/  (missing!)"
+check "... restored by name" "$(git filesync restore 'lib/[id].c' >/dev/null 2>&1; cat 'lib/[id].c')" "i"
+check "pattern: '[[]' for a '['" "$(ents 'br[[]1].c')" "br[1].c "
 
 # =============================================================================
 section "34. Hooks: pre-commit checks what is committed, pre-push the server"
@@ -3887,18 +3899,33 @@ git filesync source map "$URL34" "$T/co34" >/dev/null
 (cd "$T/co34" && git branch feat && git tag v9)
 quiet git filesync set -b feat a.c
 quiet git filesync set --tag v9 b.c
+quiet git filesync set -b feat --tag v9 c.c
 git commit -q -m "feat, v9"
 OUT=$(git filesync hook pre-push </dev/null 2>&1)
 check "pre-push: branch not on the server" \
   "$(echo "$OUT" | grep -c "^filesync: a.c: branch 'feat' is not on the server ($URL34) - push it there first$")" "1"
 check "pre-push: tag not on the server" \
   "$(echo "$OUT" | grep -c "^filesync: b.c: tag 'v9' is not on the server ($URL34) - push it there first$")" "1"
+check "pre-push: pinned to a tag, its branch doesn't matter" \
+  "$(echo "$OUT" | grep -c "c.c.*branch")-$(echo "$OUT" | grep -c "c.c.*tag 'v9'")" "0-1"
 check "pre-push: the commit itself is" "$(echo "$OUT" | grep -c 'synced from upstream commit')" "0"
 check "pre-commit: the mapping is fine with them" "$(git commit -q --allow-empty -m e 2>&1)" ""
 (cd "$T/co34" && git push -q origin feat v9)
 check "pre-push: both pushed" "$(git filesync hook pre-push </dev/null 2>&1)" ""
 git filesync hooks uninstall >/dev/null
 git filesync source map "$URL34" --unset >/dev/null
+
+# pre-commit without upstream (server gone, no cache): a missing file is
+# still found, what needs upstream is left out
+mv "$T/m34.git" "$T/m34-away.git"
+rm -rf "$(git filesync cache dir)"
+git rm -q a.c && echo X >> b.c && git add b.c
+OUT=$(pc)
+check "pre-commit offline: a missing file found" \
+  "$(echo "$OUT" | grep -c '^filesync: a.c: missing (NOT ALLOWED: still linked)$')" "1"
+check "pre-commit offline: no modification claimed" "$(echo "$OUT" | grep -c 'NOT ALLOWED: not adaptable')" "0"
+git reset -q --hard
+mv "$T/m34-away.git" "$T/m34.git"
 
 # =============================================================================
 section "Upstream repositories untouched"

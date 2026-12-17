@@ -264,10 +264,12 @@ Without a command, `status` runs. `PATH` is a file or a directory (all
 linked files below it), relative to the current directory, as are the
 paths in the output. A `PATH` with `*`, `?` or `[` is a pattern as in the
 shell, relative to the current directory: `'*.c'` only there, `'src/*.c'`
-only in `src`, `'**/*.c'` at any depth – unless it names an entry or an
-existing file. Quote it for the shell. It selects the entries it matches
+only in `src`, `'**/*.c'` at any depth – unless it names an entry, an
+existing file or a file of a linked directory, as in git; `[[]` matches a
+`[`. Quote it for the shell. It selects the entries it matches
 (a matching directory: all below it), never other files here; matching none
-is an error. Options follow the command; its syntax shows all of
+is an error. Commands that change entries take whole ones: files of a
+linked directory that a pattern matches are left out, with a warning. Options follow the command; its syntax shows all of
 them, and `git filesync <command> -h` lists them. `--no-fetch`,
 `--remote` and `--color` are described only under [Common
 options](#common-options).
@@ -1124,8 +1126,8 @@ not adaptable:
 filesync: src/foo.c: modified (NOT ALLOWED: not adaptable)
 ```
 
-It uses upstream as cached or [mapped](#source-map) and fetches only if
-something is missing; what can't be judged without upstream is left out.
+It uses upstream as cached or [mapped](#source-map) and fetches only what
+the cache lacks; what can't be judged without upstream is left out.
 
 **Sharing `pre-push` with Git LFS:** git passes the refs being pushed on
 stdin, once. The git-filesync block reads them and hands them on to the
