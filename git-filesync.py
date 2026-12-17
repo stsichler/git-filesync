@@ -2995,8 +2995,8 @@ def select_links(ctx, repo, reg, paths, whole=False, check=False):
     names neither an entry, an existing file nor a file at the base of a
     [dir] entry is a pattern (PathPattern): it selects the entries it
     matches - and the files at the base of [dir] entries it matches (see
-    entry_files); whole: those are left out, with a warning. One that
-    matches none is an error."""
+    entry_files); whole: that's an error. One that matches none is an
+    error."""
     if not paths:
         return reg.links()
     found = {}
@@ -3046,8 +3046,8 @@ def select_links(ctx, repo, reg, paths, whole=False, check=False):
                 raise FsError(f"pathspec '{s}' did not match any entry" + (
                     f" (matches files in {dirs} - give the whole entry)" if dirs else ""))
             if whole and dirs:
-                warn(f"pathspec '{s}' also matches files in {dirs} - left out "
-                     "(give the whole entry)")
+                raise FsError(f"pathspec '{s}' also matches files in {dirs} - give the whole "
+                              "entry")
             continue
         if inside:
             d = inside[0]

@@ -268,8 +268,8 @@ only in `src`, `'**/*.c'` at any depth – unless it names an entry, an
 existing file or a file of a linked directory, as in git; `[[]` matches a
 `[`. Quote it for the shell. It selects the entries it matches
 (a matching directory: all below it), never other files here; matching none
-is an error. Commands that change entries take whole ones: files of a
-linked directory that a pattern matches are left out, with a warning. Options follow the command; its syntax shows all of
+is an error. Commands that change entries take whole ones: for them, a
+pattern that matches files of a linked directory is an error. Options follow the command; its syntax shows all of
 them, and `git filesync <command> -h` lists them. `--no-fetch`,
 `--remote` and `--color` are described only under [Common
 options](#common-options).

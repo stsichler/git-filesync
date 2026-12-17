@@ -3802,10 +3802,11 @@ git checkout -q .
 check "pull PATTERN" "$(git filesync pull '*.h')" "b.h: up to date"
 check "pattern matching only files of a [dir]: error" "$( (git filesync pull 'lib/*.c'; echo $?) 2>&1 | oneline)" \
   "error: pathspec 'lib/*.c' did not match any entry (matches files in 'lib/' - give the whole entry) 2 "
-check "pattern matching entries: files of a [dir] left out" "$(git filesync unlink -n '**/*.c' 2>/dev/null | oneline)" \
-  "would unlink a.c would unlink br[1].c would unlink src/q.c "
-check "... with a warning" "$(git filesync unlink -n '**/*.c' 2>&1 >/dev/null)" \
-  "warning: pathspec '**/*.c' also matches files in 'lib/' - left out (give the whole entry)"
+check "pattern matching entries and files of a [dir]: error" \
+  "$( (git filesync unlink -n '**/*.c'; echo $?) 2>&1 | oneline)" \
+  "error: pathspec '**/*.c' also matches files in 'lib/' - give the whole entry 2 "
+check "pattern matching entries only" "$(git filesync unlink -n '*.c' | oneline)" \
+  "would unlink a.c would unlink br[1].c "
 
 # files of a [dir] as PATH: also for set and versions, checked
 check "set FILE of a [dir]: shows the entry" "$(ents lib/sub/z.c)" "lib/ "
