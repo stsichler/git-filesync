@@ -304,7 +304,8 @@ check "missing: long format" \
   "$(git filesync status src/lib.c | grep -cE "^${TAB}missing:[[:space:]]+src/lib\.c  \(NOT ALLOWED: still linked\)$")" "1"
 check "missing: hints" "$(git filesync status src/lib.c | grep -c 'git filesync restore <file>...')" "1"
 check "missing: exit code" "$(rc git filesync status --exit-code src/lib.c)" "1"
-check "missing: hook output" "$(git filesync hook post-merge 2>&1 | grep -c 'src/lib.c: MISSING')" "1"
+check "missing in the working tree only: the hooks leave it to status" \
+  "$(git filesync hook pre-commit 2>&1)$(git filesync hook pre-push </dev/null 2>&1)" ""
 check "pull refuses a missing file" "$(git filesync pull src/lib.c 2>&1)" \
   "error: src/lib.c: missing - bring it back with 'git filesync restore src/lib.c', or remove the link with 'git filesync unlink src/lib.c'"
 quiet pullc --all
@@ -313,17 +314,18 @@ check "pull --all leaves a missing file alone" \
 git restore src/lib.c
 
 # hooks: install and remove our own hook files; 'hooks' shows their state
-check "hooks: none yet" "$(git filesync hooks | cut -d' ' -f1-3 | oneline)" "pre-push: not installed post-merge: not installed "
+check "hooks: none yet" "$(git filesync hooks | cut -d' ' -f1-3 | oneline)" "pre-commit: not installed pre-push: not installed "
 git filesync hooks install >/dev/null
-check "hooks installed" "$(ls .git/hooks/pre-push .git/hooks/post-merge 2>/dev/null | lines)" "2"
-check "hooks: installed" "$(git filesync hooks | oneline)" "pre-push: installed post-merge: installed "
+check "hooks installed: pre-commit, pre-push" \
+  "$(ls .git/hooks/pre-commit .git/hooks/pre-push .git/hooks/post-merge 2>/dev/null | lines)" "2"
+check "hooks: installed" "$(git filesync hooks | oneline)" "pre-commit: installed pre-push: installed "
 git filesync hooks uninstall >/dev/null
-check "own hooks removed" "$(ls .git/hooks/pre-push .git/hooks/post-merge 2>/dev/null | lines)" "0"
+check "own hooks removed" "$(ls .git/hooks/pre-commit .git/hooks/pre-push .git/hooks/post-merge 2>/dev/null | lines)" "0"
 check "install-hooks is 'hooks install' now" "$(rc git filesync install-hooks)" "2"
 
 # foreign hooks: hooks install leaves them alone and prints the lines to add.
-# pre-push gets these lines added by hand, post-merge stays without them;
-# hooks uninstall must remove only our lines.
+# pre-push gets these lines added by hand, a foreign post-merge is none of
+# our business; hooks uninstall must remove only our lines.
 printf '#!/bin/sh\necho mine\n' > .git/hooks/pre-push
 chmod +x .git/hooks/pre-push
 check "hooks: a foreign hook" "$(git filesync hooks | grep -c "^pre-push: hook of another tool, without our lines (add them with 'git filesync hooks install --force')$")" "1"
@@ -332,7 +334,8 @@ check "foreign pre-push: put our lines before git lfs" \
   "$(echo "$OUT" | grep -c '^pre-push: hook exists, add these lines to .*, before commands that read the pushed refs from stdin (e.g. git lfs pre-push):$')" "1"
 echo "$OUT" | sed -n '/^# git-filesync/,/^git_filesync_refs_end$/p' >> .git/hooks/pre-push
 printf '#!/bin/sh\necho other\n' > .git/hooks/post-merge
-git filesync hooks uninstall >/dev/null
+check "foreign post-merge: not shown" "$(git filesync hooks | grep -c post-merge)" "0"
+check "foreign post-merge: not mentioned by uninstall" "$(git filesync hooks uninstall | grep -c post-merge)" "0"
 check "foreign hook: own lines removed" "$(cat .git/hooks/pre-push)" "$(printf '#!/bin/sh\necho mine')"
 check "foreign hook: still executable" "$([ -x .git/hooks/pre-push ] && echo yes)" "yes"
 check "foreign hook without snippet untouched" "$(cat .git/hooks/post-merge)" "$(printf '#!/bin/sh\necho other')"
@@ -354,14 +357,39 @@ check "uninstall after --force: foreign lines kept" "$(cat .git/hooks/pre-push)"
 rm -f .git/hooks/pre-push
 
 # hooks of an older version are updated in place, other lines kept
-printf '#!/bin/sh\necho mine\n# git-filesync: old\ngit filesync hook post-merge </dev/null || true\nexit 0\n' \
-  > .git/hooks/post-merge
-check "hooks: an old hook of ours is outdated" "$(git filesync hooks | grep -c '^post-merge: outdated')" "1"
-check "hooks install: old hook updated" "$(git filesync hooks install 2>/dev/null | grep -c '^post-merge: updated')" "1"
-check "updated hook: new command, rest kept" "$(sed -n '2p;4,5p' .git/hooks/post-merge | oneline)" \
-  "echo mine git filesync hook post-merge \"\$@\" </dev/null || true exit 0 "
+printf '#!/bin/sh\necho mine\n# git-filesync: old\ngit filesync hook pre-push "$@" || [ $? -ne 3 ] || exit 1\nexit 0\n' \
+  > .git/hooks/pre-push
+check "hooks: an old hook of ours is outdated" "$(git filesync hooks | grep -c '^pre-push: outdated')" "1"
+check "hooks install: old hook updated" "$(git filesync hooks install 2>/dev/null | grep -c '^pre-push: updated')" "1"
+check "updated hook: new lines, rest kept" "$(sed -n '2,3p;9p' .git/hooks/pre-push | cut -c1-30 | oneline)" \
+  "echo mine # git-filesync: checks that th exit 0 "
 check "hooks install again: nothing to do" "$(git filesync hooks install 2>/dev/null | grep -c 'already installed')" "2"
 git filesync hooks uninstall >/dev/null
+rm -f .git/hooks/pre-push
+
+# the post-merge hook of older versions (until 0.27): 'hooks' shows it as
+# outdated, hooks install and uninstall remove it - the whole file if it is
+# only ours; until then it does nothing
+printf '#!/bin/sh\n# git-filesync: old\ngit filesync hook post-merge "$@" </dev/null || true\n' \
+  > .git/hooks/post-merge
+check "old post-merge: outdated" \
+  "$(git filesync hooks | grep -c "^post-merge: outdated (remove with 'git filesync hooks install')$")" "1"
+check "old post-merge: does nothing" "$(git filesync hook post-merge 0 2>&1; echo "rc=$?")" "rc=0"
+check "old post-merge: hooks install removes it" \
+  "$(git filesync hooks install | grep -c '^post-merge: removed (no longer used)$') $(ls .git/hooks/post-merge 2>/dev/null | lines)" "1 0"
+check "old post-merge: gone from hooks" "$(git filesync hooks | grep -c post-merge)" "0"
+git filesync hooks uninstall >/dev/null
+printf '#!/bin/sh\necho other\n# git-filesync: old\ngit filesync hook post-merge "$@" </dev/null || true\n' \
+  > .git/hooks/post-merge
+check "old post-merge with foreign lines: hooks uninstall keeps them" \
+  "$(git filesync hooks uninstall | grep -c '^post-merge: git-filesync lines removed (no longer used), rest of hook kept$') $(cat .git/hooks/post-merge | oneline)" \
+  "1 #!/bin/sh echo other "
+printf '# git-filesync: old\ngit filesync hook post-merge "$@" </dev/null || true\n' >> .git/hooks/post-merge
+check "... and so does hooks install" \
+  "$(git filesync hooks install | grep -c '^post-merge: git-filesync lines removed (no longer used), rest of hook kept$') $(cat .git/hooks/post-merge | oneline)" \
+  "1 #!/bin/sh echo other "
+git filesync hooks uninstall >/dev/null
+rm -f .git/hooks/post-merge
 
 # a hook file we wrote (before 0.9.1: ending in exit 0) is rewritten without
 # exit 0, so lines appended later (git lfs install's) run
@@ -477,7 +505,7 @@ for mode in autocrlf textauto plain; do
   # which lacks that form of the synced version (merged above)
   git clone -q --no-local . ../s2 && cd ../s2
   OBJ=$(git count-objects | cut -d' ' -f1)
-  quiet git filesync status; quiet git filesync diff; quiet git filesync hook post-merge 0
+  quiet git filesync status; quiet git filesync diff; quiet git filesync hook pre-push </dev/null
   check "$mode: status, diff, hook write no objects" "$(git count-objects | cut -d' ' -f1)" "$OBJ"
   cd ../s; rm -rf ../s2
 
@@ -755,7 +783,6 @@ check "violation reported (uncommitted)" "$(git filesync status -s src/bar.h)" "
 check "violation in long format" \
   "$(git filesync status src/bar.h | grep -cE "^${TAB}modified:[[:space:]]+src/bar\.h  \(NOT ALLOWED: not adaptable\)")" "1"
 check "violation exit code" "$(rc git filesync status --exit-code src/bar.h)" "1"
-check "violation in hook output" "$(git filesync hook pre-push origin x </dev/null 2>&1 | grep -c 'NOT ALLOWED')" "1"
 check "pull refuses to merge into a file not adaptable" "$(rc pullc src/bar.h)" "2"
 check "refusal: how to go on (uncommitted: pull --overwrite or git restore)" \
   "$(pullc src/bar.h 2>&1 | grep -c "discard them with 'git filesync restore -SW src/bar.h', or sync anyway with 'git filesync pull --overwrite src/bar.h'; only the uncommitted ones: 'git restore -SW src/bar.h'$")" "1"
@@ -1030,7 +1057,6 @@ check "status --exit-code" "$(rc git filesync status --exit-code)" "1"
 check "status: advice.statusHints=false" "$(git -c advice.statusHints=false filesync status | grep -c '(use ')" "0"
 check "status -v: all files listed" \
   "$(git filesync status -v | grep -A6 '^Linked files:' | grep -cE "^${TAB}(unmodified|adapted):")" "5"
-check "hook: adapted alone is quiet" "$(git filesync hook pre-push origin x </dev/null 2>&1 | grep -c 'c\.c')" "0"
 
 # pull refuses to overwrite uncommitted changes (like git pull)
 check "pull refuses uncommitted changes" "$(rc pullc d.c)" "2"
@@ -1543,7 +1569,6 @@ check "diff --for-upstream: the upstream path after a rename" \
 git checkout -q r.c
 check "deleted upstream: status rc 0" "$(rc git filesync status)" "0"
 check "deleted upstream: --exit-code" "$(rc git filesync status --exit-code gone.c)" "1"
-check "deleted upstream: hook" "$(git filesync hook pre-push origin x </dev/null 2>&1 | grep -c 'gone.c: upstream deleted')" "1"
 
 # pull follows the rename; a committed adaptation is merged across it
 sedi 's/^e$/e-local/' r.c
@@ -2469,9 +2494,6 @@ check "sync point unknown: long format" \
   "$(git filesync status | grep -c 'a.c  (previous sync point unknown)')" "1"
 check "sync point unknown: the hint names both causes" \
   "$(git filesync status 2>&1 | grep -c "a.c: previous sync point [0-9a-f]* not found in .* - not on the server (history rewritten there, synced from an unpushed commit or another upstream): 'git filesync pull a.c' syncs to its current version")" "1"
-OUT=$(git filesync hook post-merge 2>&1)
-check "sync point unknown: the hooks don't say pull" \
-  "$(echo "$OUT" | grep -c "run 'git filesync pull")-$(echo "$OUT" | grep -c "'pull --all' leaves out older and diverged files")" "0-1"
 check "sync point unknown: pull --all leaves it out, says so" \
   "$(git filesync pull --all 2>&1 | grep -c ": previous sync point not found - left out (see 'git filesync status')$")-$(git status --porcelain)" \
   "2-"
@@ -2528,8 +2550,6 @@ check "same version off the branch: status says pull --all leaves it out" \
   "$(git filesync status 2>&1 | grep -c 'pull --all" leaves out older and diverged ones')" "1"
 check "same version off the branch: no 'not pushed' warning" \
   "$(git filesync status 2>&1 | grep -c 'not pushed')" "0"
-check "same version off the branch: the hook doesn't say pull" \
-  "$(OUT=$(git filesync hook post-merge 2>&1); echo "$OUT" | grep -c "run 'git filesync pull")-$(echo "$OUT" | grep -c "'pull --all' leaves out older and diverged files: pull them by name")" "0-1"
 check "same version off the branch: pull --all leaves it out" \
   "$(git filesync pull --all 2>&1 | grep -c 'f.txt: history diverged - left out')-$(git status --porcelain)" "1-"
 check "same version off the branch: pull --all -b once takes it" \
@@ -3790,6 +3810,95 @@ check "set FILE of a [dir]: shows the entry" "$(ents lib/sub/z.c)" "lib/ "
 check "set: a file not the entry's" "$(ents lib/own.c)" \
   "error: lib/own.c is not linked (in the linked directory lib/, but not one of its files) "
 check "versions: a file not the entry's" "$(rc git filesync versions lib/own.c)" "2"
+
+# =============================================================================
+section "34. Hooks: pre-commit checks what is committed, pre-push the server"
+# =============================================================================
+
+cd "$T" && git init -q m34
+(cd m34 && mkdir lib && echo a > a.c && echo b > b.c && echo c > c.c && echo x > lib/x.c \
+  && git add . && git commit -qm init)
+git clone -q --bare m34 m34.git && git clone -q m34.git co34
+URL34="$T/m34.git"
+new_repo s34
+for f in a.c c.c lib; do quiet git filesync add "$URL34" "$f"; done
+quiet git filesync add --adaptable "$URL34" b.c
+git commit -q --no-edit
+pc() { git filesync hook pre-commit 2>&1; }
+
+check "pre-commit: nothing to say" "$(pc)" ""
+echo A >> a.c
+check "pre-commit: a change not staged isn't committed" "$(pc)" ""
+git add a.c
+check "pre-commit: a staged change not allowed" "$(pc | head -1)" \
+  "filesync: a.c: modified (NOT ALLOWED: not adaptable)"
+check "pre-commit: only a warning by default" "$(pc | tail -1) $(rc git filesync hook pre-commit)" \
+  "filesync: committing anyway (refuse such commits: git config filesync.commitCheck error) 0"
+git restore -SW a.c
+echo B >> b.c && git add b.c
+check "pre-commit: an adaptable file may change" "$(pc)" ""
+git restore -SW b.c
+git rm -q a.c
+check "pre-commit: a linked file deleted" "$(pc | head -1)" "filesync: a.c: missing (NOT ALLOWED: still linked)"
+git restore -SW a.c
+echo X >> lib/x.c && git add lib/x.c
+check "pre-commit: a file of a [dir] changed" "$(pc | head -1)" \
+  "filesync: lib/x.c: modified (NOT ALLOWED: not adaptable)"
+git rm -qf lib/x.c
+check "pre-commit: a file of a [dir] deleted" "$(pc | head -1)" \
+  "filesync: lib/x.c: missing (NOT ALLOWED: still linked)"
+git restore -SW lib
+
+# an error of the staged registry's own: entries overlapping
+cp .git-filesync "$T/reg34"
+git config -f .git-filesync file.lib/x.c.source "$(git config -f .git-filesync file.a.c.source)"
+git config -f .git-filesync file.lib/x.c.path lib/x.c
+check "pre-commit: not staged, not committed" "$(pc)" ""
+git add .git-filesync
+check "pre-commit: an error of the staged registry" "$(pc | grep -c '^filesync: lib/x.c: ERROR: overlaps with the entry for lib/')" "1"
+cp "$T/reg34" .git-filesync && git add .git-filesync
+
+# pull -W, then only the registry staged: the file staged doesn't fit its base
+(cd "$T/co34" && echo c2 > c.c && git commit -qam c2 && git push -q)
+quiet git filesync pull -W c.c
+git add .git-filesync
+check "pre-commit: registry staged without the file" "$(pc | head -1)" \
+  "filesync: c.c: modified (NOT ALLOWED: not adaptable)"
+git add c.c
+check "pre-commit: ... and with it" "$(pc)" ""
+git commit -q -m c2
+
+# filesync.commitCheck: error refuses, off checks nothing; the installed hook
+echo A >> a.c && git add a.c
+git config filesync.commitCheck off
+check "commitCheck=off: no check" "$(pc)" ""
+git config filesync.commitCheck error
+check "commitCheck=error: refused" "$(rc git filesync hook pre-commit)" "3"
+quiet git filesync hooks install
+check "installed hook: commit refused" "$(rc git commit -q -m x)" "1"
+check "installed hook: also with commit -a" "$(git restore -S a.c; rc git commit -qam x)" "1"
+git config --unset filesync.commitCheck
+check "installed hook: commit goes through" "$(git add a.c; rc git commit -q -m x)" "0"
+git reset -q --hard HEAD^
+
+# pre-push: the branch or tag of an entry not on the server (only in the
+# mapped checkout) - asked on the server, never the mapping
+git filesync source map "$URL34" "$T/co34" >/dev/null
+(cd "$T/co34" && git branch feat && git tag v9)
+quiet git filesync set -b feat a.c
+quiet git filesync set --tag v9 b.c
+git commit -q -m "feat, v9"
+OUT=$(git filesync hook pre-push </dev/null 2>&1)
+check "pre-push: branch not on the server" \
+  "$(echo "$OUT" | grep -c "^filesync: a.c: branch 'feat' is not on the server ($URL34) - push it there first$")" "1"
+check "pre-push: tag not on the server" \
+  "$(echo "$OUT" | grep -c "^filesync: b.c: tag 'v9' is not on the server ($URL34) - push it there first$")" "1"
+check "pre-push: the commit itself is" "$(echo "$OUT" | grep -c 'synced from upstream commit')" "0"
+check "pre-commit: the mapping is fine with them" "$(git commit -q --allow-empty -m e 2>&1)" ""
+(cd "$T/co34" && git push -q origin feat v9)
+check "pre-push: both pushed" "$(git filesync hook pre-push </dev/null 2>&1)" ""
+git filesync hooks uninstall >/dev/null
+git filesync source map "$URL34" --unset >/dev/null
 
 # =============================================================================
 section "Upstream repositories untouched"

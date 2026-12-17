@@ -89,8 +89,8 @@ then also adds and deletes files, and your own files in it stay.
 - Try a newer version in the working tree only (`pull -W`)
 - Discarded uncommitted content is kept, with a hint how to get it back
 - Works with Git LFS on either side and with differing line-ending conventions
-- Colored output, exit codes for CI, hooks with reminders and a check that
-  synced upstream commits are pushed
+- Colored output, exit codes for CI, hooks that check what is committed
+  and that synced upstream commits are pushed
 - One Python script, standard library only
 
 ## Installation
@@ -174,7 +174,7 @@ Advanced commands:
 | `source [ACTION …]` | list sources; rename, change URL or branch; list their tags |
 | `source map [URL\|SOURCE [DIR]]` | use a local checkout of the upstream repository instead of fetching |
 | `cache [ACTION]` | the cache of upstream clones: show, list, prune, clear, print its directory |
-| `hooks [install\|uninstall]` | hooks for `push` and `merge`: reminders, check that synced upstream commits are pushed |
+| `hooks [install\|uninstall]` | hooks for `commit` and `push`: check what is committed, and that synced upstream commits are pushed |
 
 `git filesync <command> -h` lists a command's options; the
 **[manual](MANUAL.md)** describes everything in detail.

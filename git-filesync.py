@@ -303,24 +303,27 @@ Advanced commands:
     cache clear [-n]            remove all clones
     cache dir                   print its directory (e.g. for CI caching)
 
-    hooks                       the state of the pre-push/post-merge hooks:
+    hooks                       the state of the pre-commit/pre-push hooks:
                                 installed, outdated, not installed, or
                                 hooks of other tools without our lines
-    hooks install               install the hooks (or update them):
-                                reminders about pending syncs, changes
-                                not allowed, missing files, errors;
-                                pre-push also warns if a
-                                pushed file is synced to an upstream commit
-                                that isn't on the upstream server
-                                (filesync.pushCheck = warn | error, which
-                                refuses the push | off); in a pre-push hook
+    hooks install               install the hooks (or update them; removes
+                                the post-merge hook of older versions).
+                                pre-commit warns about what a commit takes:
+                                errors of entries in the staged registry,
+                                linked files missing or changed though not
+                                adaptable (filesync.commitCheck); pre-push
+                                warns if a pushed file is synced to an
+                                upstream commit, branch or tag that isn't
+                                on the upstream server, mappings aside
+                                (filesync.pushCheck). Both: warn | error,
+                                which refuses | off. In a pre-push hook
                                 shared with git lfs, our lines come first
         --force                 add our lines to existing hooks of other
                                 tools, right after the #! line (default:
                                 show the lines to add)
     hooks uninstall             remove them again (only our lines from hooks
                                 of other tools)
-    hook pre-push|post-merge    what the installed hooks run (internal)
+    hook pre-commit|pre-push    what the installed hooks run (internal)
 
     Common options:
         --no-fetch              use the cached state, don't fetch (status,
@@ -368,30 +371,41 @@ from dataclasses import dataclass, field, replace as dc_replace
 from typing import Optional
 from pathlib import Path, PureWindowsPath
 
-__version__ = "0.27.0"
+__version__ = "0.27.1"
 REGISTRY = ".git-filesync"
 EXIT_OK, EXIT_PENDING, EXIT_ERROR = 0, 1, 2
 EXIT_PIPE = 141           # output pipe closed early (128 + SIGPIPE, like git)
-EXIT_REFUSED = 3          # hook pre-push: refuse the push (filesync.pushCheck = error)
+EXIT_REFUSED = 3          # hooks: refuse the commit or push (filesync.commitCheck,
+                          # filesync.pushCheck = error)
 HOOK_MARKER = "git-filesync"
 MSG_PREFIX = "[filesync] "    # subject of every proposed commit message
-# What the installed hooks run. Only EXIT_REFUSED blocks a push - any other
-# failure (e.g. git-filesync not installed) never does. git passes the refs to
-# push on pre-push's stdin once: the block reads them into a variable and
-# restores them for the commands after it (git lfs pre-push needs them too;
-# git-assetsync's block does the same with its own variable). Nothing to
-# restore if there was nothing: a blank line instead of EOF could confuse them.
+# What the installed hooks run: (comment, commands). Only EXIT_REFUSED blocks
+# a commit or push - any other failure (e.g. git-filesync not installed) never
+# does. git passes the refs to push on pre-push's stdin once: the block reads
+# them into a variable and restores them for the commands after it (git lfs
+# pre-push needs them too; git-assetsync's block does the same with its own
+# variable). Nothing to restore if there was nothing: a blank line instead of
+# EOF could confuse them.
 REFS_VAR = "git_filesync_refs"
 HOOKS = {
-    "pre-push": "\n".join([
-        f"{REFS_VAR}=$([ $# -eq 0 ] || cat)",     # no arguments: run by hand, no stdin
-        f"printf '%s\\n' \"${REFS_VAR}\" | git filesync hook pre-push \"$@\""
-        f" || [ $? -ne {EXIT_REFUSED} ] || exit 1",
-        f"[ -z \"${REFS_VAR}\" ] || exec <<{REFS_VAR}_end",
-        f"${REFS_VAR}",
-        f"{REFS_VAR}_end"]),
-    "post-merge": 'git filesync hook post-merge "$@" </dev/null || true',
+    "pre-commit": (
+        "checks that a commit's linked files are consistent; refuses the commit only "
+        "with filesync.commitCheck = error",
+        f"git filesync hook pre-commit </dev/null || [ $? -ne {EXIT_REFUSED} ] || exit 1"),
+    "pre-push": (
+        "checks that the upstream commits of a push are on the server; refuses the push "
+        "only with filesync.pushCheck = error",
+        "\n".join([
+            f"{REFS_VAR}=$([ $# -eq 0 ] || cat)",     # no arguments: run by hand, no stdin
+            f"printf '%s\\n' \"${REFS_VAR}\" | git filesync hook pre-push \"$@\""
+            f" || [ $? -ne {EXIT_REFUSED} ] || exit 1",
+            f"[ -z \"${REFS_VAR}\" ] || exec <<{REFS_VAR}_end",
+            f"${REFS_VAR}",
+            f"{REFS_VAR}_end"])),
 }
+# hooks of older versions: hooks install/uninstall remove our lines; until
+# then 'hook post-merge' does nothing
+OLD_HOOKS = ("post-merge",)
 # after edit, which changes only .git-filesync
 REGISTRY_STAGED = (f'{REGISTRY} staged (use "git filesync status" to see what changes, '
                    '"git filesync pull <file>..." to sync)')
@@ -1617,6 +1631,13 @@ class Context:
         p = git(["-C", d, "for-each-ref", "--count=1", "--contains", commit,
                  "refs/remotes/origin/", "refs/tags/"], env=clean_env(), check=False)
         return p.returncode == 0 and bool(out(p))
+
+    def ref_on_server(self, url, ref):
+        """Is ref (('branch' | 'tag', name)) on url's server, whatever is
+        mapped? Asked after on_server, which fetched the cache clone."""
+        name = f"refs/remotes/origin/{ref[1]}" if ref[0] == "branch" else f"refs/tags/{ref[1]}"
+        return git(["-C", self._cache(self.url(url)), "rev-parse", "-q", "--verify", name],
+                   env=clean_env(), check=False).returncode == 0
 
     @staticmethod
     def _drop_heads(d):
@@ -3305,6 +3326,24 @@ def source_problem(link):
     return None
 
 
+def registry_problem(repo, link):
+    """Why an entry ([file] or [dir]) can't be used, judged by the registry
+    alone (its path, patterns, overlaps, source); None if nothing."""
+    if link.is_dir:
+        try:
+            link.target
+            link.check_patterns()
+        except FsError as e:
+            return str(e)
+    else:
+        problem = path_problem(link.rel)
+        if problem:
+            return (f"{problem} - entry ignored; remove it with "
+                    f"'git config -f {REGISTRY} --remove-section \"file.{link.rel}\"'")
+    others = link.reg.overlapping(link.rel, "dir" if link.is_dir else "file")
+    return overlap_text(repo, link, others) if others else source_problem(link)
+
+
 def overlap_text(repo, link, others):
     """The error for an entry that overlaps with others (see Registry.overlapping)."""
     return (f"overlaps with the entry for {and_list(others)} - entries must not overlap; "
@@ -3496,18 +3535,8 @@ def evaluate(ctx, repo, link):
     st = FileState(link=link, rel=link.rel, old=link.commit, old_blob=link.blob,
                    new_path=link.path, adaptable=link.adaptable, unsynced=link.unsynced)
     url, ref, path = link.url, link.ref, link.path
-    problem = path_problem(link.rel)
-    if problem:
-        st.error = (f"{problem} - entry ignored; remove it with "
-                    f"'git config -f {REGISTRY} --remove-section \"file.{link.rel}\"'")
-        return st
-    others = link.reg.overlapping(link.rel, "file")
-    if others:
-        st.error = overlap_text(repo, link, others)
-        return st
-    problem = source_problem(link)
-    if problem:
-        st.error = problem
+    st.error = registry_problem(repo, link)
+    if st.error:
         return st
     try:
         src = st.src = ctx.source(url, ref, link.name, link.line)
@@ -3748,16 +3777,8 @@ def evaluate_dir(ctx, repo, dlink):
     upstream directory its patterns select - against those at its base."""
     st = DirState(link=dlink, rel=dlink.rel, old=dlink.commit, old_blob=dlink.tree,
                   new_path=dlink.path, adaptable=dlink.adaptable, unsynced=dlink.unsynced)
-    try:
-        dlink.target
-        dlink.check_patterns()
-    except FsError as e:
-        st.error = str(e)
-        return st
-    others = dlink.reg.overlapping(dlink.rel, "dir")
-    problem = overlap_text(repo, dlink, others) if others else source_problem(dlink)
-    if problem:
-        st.error = problem
+    st.error = registry_problem(repo, dlink)
+    if st.error:
         return st
     ref, path = dlink.ref, dlink.path
     try:
@@ -7038,29 +7059,6 @@ def cmd_cache(args):
     return EXIT_OK
 
 
-def hook_reminders(ctx, repo):
-    """Terse notes on stderr about linked files needing attention: something
-    to sync, a change not allowed, a missing file, an error."""
-    links = Registry(repo).links()
-    prefetch(ctx, repo, links)
-    sts = [evaluate(ctx, repo, link) for link in links]
-    attention = [st for st in sts if st.attention]
-    for st in attention:
-        print(f"filesync: {paint(st.rel, 'yellow', 'err')}: {render(describe(st), 'err')}",
-              file=sys.stderr)
-    if any(st.pending and not st.off_track for st in attention):
-        print("filesync: run 'git filesync pull <file>' to sync", file=sys.stderr)
-    if any(st.off_track for st in attention):
-        print("filesync: 'pull --all' leaves out older and diverged files: pull them by name",
-              file=sys.stderr)
-    if any(st.violation for st in attention):
-        print("filesync: see 'git filesync status' and 'git filesync diff <file>' "
-              "for changes not allowed", file=sys.stderr)
-    if any(st.missing for st in attention):
-        print("filesync: run 'git filesync restore <file>' to bring a missing file back, "
-              "or 'git filesync unlink <file>' to remove its link", file=sys.stderr)
-
-
 def pushed_revs(hook_args):
     """(commits a push sends, commits the remote has there): from the
     pre-push hook's stdin ('<local ref> <local sha> <remote ref> <remote
@@ -7093,76 +7091,144 @@ def registry_blobs(repo, revs):
 
 
 def registry_entries(repo, blob):
-    """[(url, synced commit, rel)] of the links in a version (blob id) of
-    .git-filesync (none if it isn't readable)."""
+    """[(url, synced commit, refs, rel)] of the links in a version (blob id)
+    of .git-filesync (none if it isn't readable); refs: what the link
+    follows upstream, as ('branch' | 'tag', name) - its source's branch and,
+    if pinned, the tag it was synced through (synced-tag; else a tag that
+    isn't a pattern)."""
     p = repo.git(["config", "--blob", blob, "--list", "-z"], check=False)
     if p.returncode:
         return []
     sources, files, dirs = parse_registry(p.stdout)
     entries = []
     for rel, v in sorted(list(files.items()) + [(d + "/", v) for d, v in dirs.items()]):
-        url = sources.get(v.get("source", ""), {}).get("url")
+        source = sources.get(v.get("source", ""), {})
+        url, tag = source.get("url"), v.get("synced-tag") or v.get("tag", "")
         if url and v.get("commit"):
-            entries.append((url, v["commit"], rel))
+            refs = ((("branch", source["branch"]),) if source.get("branch") else ()) + \
+                ((("tag", tag),) if tag and not is_tag_pattern(tag) else ())
+            entries.append((url, v["commit"], refs, rel))
     return entries
 
 
 def push_check(ctx, repo, hook_args):
-    """pre-push: links in the pushed commits whose synced upstream commit is
-    not on the upstream server (e.g. pulled from an unpushed commit of a
-    mapped checkout) - others couldn't find their base. Entries the remote
-    already has (in the commits the push replaces, or on its remote-tracking
-    branches) were checked when they were pushed and are skipped, so a push
-    usually needs no request upstream. Warns on stderr; True if such a link
-    was found."""
+    """pre-push: links in the pushed commits that others couldn't sync as
+    they are: the synced upstream commit, the branch or the tag is not on the
+    upstream server (e.g. pulled from an unpushed commit or branch of a
+    mapped checkout) - asked via the cache clone, never a mapping. Entries
+    the remote already has (in the commits the push replaces, or on its
+    remote-tracking branches) were checked when they were pushed and are
+    skipped, so a push usually needs no request upstream. Warns on stderr;
+    True if such a link was found."""
     revs, remote = pushed_revs(hook_args)
     if hook_args:
         remote += out(repo.git(["for-each-ref", "--format=%(objectname)",
                                 f"refs/remotes/{hook_args[0]}/"], check=False)).split()
-    known = {(norm_url(url), commit) for blob in registry_blobs(repo, remote)
-             for url, commit, _ in registry_entries(repo, blob)}
-    found = {}       # (url, commit) -> [rels]
+    known = {(norm_url(url), commit, refs) for blob in registry_blobs(repo, remote)
+             for url, commit, refs, _ in registry_entries(repo, blob)}
+    found = {}       # (url, commit, refs) -> [rels]
     for blob in registry_blobs(repo, revs):
-        for url, commit, rel in registry_entries(repo, blob):
-            if (norm_url(url), commit) in known:
+        for url, commit, refs, rel in registry_entries(repo, blob):
+            if (norm_url(url), commit, refs) in known:
                 continue
-            rels = found.setdefault((url, commit), [])
+            rels = found.setdefault((url, commit, refs), [])
             if rel not in rels:
                 rels.append(rel)
-    unpushed = False
-    for (url, commit), rels in found.items():
-        on = ctx.on_server(url, commit)
-        if on:
-            continue
+    bad = False
+    for (url, commit, refs), rels in found.items():
         what = paint(", ".join(rels), "yellow", "err")
+        on = ctx.on_server(url, commit)
         if on is None:
             print(f"filesync: {what}: cannot check whether upstream commit {commit[:12]} "
                   f"is on the server ({url} not reachable)", file=sys.stderr)
-        else:
+            continue
+        if not on:
             print(f"filesync: {what}: synced from upstream commit {commit[:12]}, which is "
                   f"not on the server ({url}) - push it there first", file=sys.stderr)
-            unpushed = True
-    return unpushed
+            bad = True
+        for kind, name in refs:
+            if not ctx.ref_on_server(url, (kind, name)):
+                print(f"filesync: {what}: {kind} '{name}' is not on the server ({url}) "
+                      "- push it there first", file=sys.stderr)
+                bad = True
+    return bad
+
+
+def index_blob(repo, rel):
+    """The blob id of rel in the index (None: none there)."""
+    staged = repo.staged()
+    return staged[rel] if rel in staged else repo.head_blob(rel)
+
+
+def commit_check(ctx, repo):
+    """pre-commit: what a commit takes that isn't consistent - the
+    .git-filesync of the index (an entry with an error of its own, e.g.
+    overlapping others, or without its source) and its linked files there
+    (missing, or changed though not adaptable). Upstream as cached or mapped
+    (nothing fetched without need); what can't be judged without it (e.g.
+    the server not reachable) is left out - that's for the push check and
+    status. Warns on stderr; True if something was found."""
+    found = []        # (rel as shown, text)
+    try:
+        staged = repo.registry("index")
+    except FsError as e:
+        found.append((REGISTRY, f"ERROR: {e}"))
+        staged = None
+    usable = set()
+    for e in staged.links() if staged else []:
+        problem = registry_problem(repo, e)
+        if problem:
+            found.append((e.shown_rel, f"ERROR: {problem}"))
+        elif not e.unsynced:      # a new link: no base, nothing to compare
+            usable.add((e.rel, e.is_dir))
+    # each as the working tree's entry sees the index (see local_state): an
+    # entry the working tree doesn't have is left out
+    links = [lk for lk in Registry(repo).links() if (lk.rel, lk.is_dir) in usable]
+    prefetch(ctx, repo, links)
+    for link in links:
+        st = evaluate(ctx, repo, link)
+        e = st.entries[1]
+        if e is None or e.unsynced or sync_keys(e.v) != sync_keys(link.v):
+            continue          # what the index has, judged by another base: not here
+        if link.is_dir:
+            files = st.layer_files[1]
+            members = [m for m in st.members if files and m.link.below in files]
+        else:
+            members = [st]
+        for m in members:
+            if index_blob(repo, m.rel) is None:
+                found.append((m.rel, "missing (NOT ALLOWED: still linked)"))
+            elif not e.adaptable and m.index_adapted:
+                found.append((m.rel, "modified (NOT ALLOWED: not adaptable)"))
+    for rel, text in found:
+        print(f"filesync: {paint(rel, 'yellow', 'err')}: {paint(text, 'boldred', 'err')}",
+              file=sys.stderr)
+    if found:
+        print("filesync: see 'git filesync status'", file=sys.stderr)
+    return bool(found)
 
 
 def cmd_hook(ctx, repo, args):
-    """Run by the installed hooks (HOOKS). Reminders on stderr; pre-push also
-    checks the pushed commits (filesync.pushCheck = warn | error | off).
-    Exit code EXIT_REFUSED only to refuse a push."""
-    hook_reminders(ctx, repo)
-    if args.name != "pre-push":
-        return EXIT_OK
-    mode = out(repo.git(["config", "filesync.pushCheck"], check=False)).lower() or "warn"
+    """Run by the installed hooks (HOOKS): pre-commit checks what is
+    committed (filesync.commitCheck), pre-push the pushed commits
+    (filesync.pushCheck) - each warn | error | off. (A hook of an older
+    version, OLD_HOOKS: main does nothing.) Exit code EXIT_REFUSED only to
+    refuse."""
+    key, act, acting, check = \
+        ("commitCheck", "commit", "committing", lambda: commit_check(ctx, repo)) \
+        if args.name == "pre-commit" else \
+        ("pushCheck", "push", "pushing", lambda: push_check(ctx, repo, args.hook_args))
+    mode = out(repo.git(["config", f"filesync.{key}"], check=False)).lower() or "warn"
     if mode not in ("warn", "error", "off"):
-        warn(f"filesync.pushCheck: unknown value '{mode}', using 'warn'")
+        warn(f"filesync.{key}: unknown value '{mode}', using 'warn'")
         mode = "warn"
-    if mode == "off" or not push_check(ctx, repo, args.hook_args):
+    if mode == "off" or not check():
         return EXIT_OK
     if mode == "error":
-        print(paint("filesync: push refused (filesync.pushCheck = error)", "boldred", "err"),
+        print(paint(f"filesync: {act} refused (filesync.{key} = error)", "boldred", "err"),
               file=sys.stderr)
         return EXIT_REFUSED
-    print("filesync: pushing anyway (refuse such pushes: git config filesync.pushCheck error)",
+    print(f"filesync: {acting} anyway (refuse such {act}s: git config filesync.{key} error)",
           file=sys.stderr)
     return EXIT_OK
 
@@ -7185,10 +7251,9 @@ def hook_dir(repo, action=None):
     return hookdir
 
 
-def hook_snippet(cmd):
-    return (f"# {HOOK_MARKER}: reminders about linked files; blocks a push only "
-            "with filesync.pushCheck = error\n"
-            f"{cmd}\n")
+def hook_snippet(name):
+    comment, cmd = HOOKS[name]
+    return f"# {HOOK_MARKER}: {comment}\n{cmd}\n"
 
 
 def is_our_hook_line(line):
@@ -7207,12 +7272,12 @@ def cmd_hooks(repo, args):
     hookdir = hook_dir(repo)
     if out(repo.git(["config", "core.hooksPath"], check=False)):
         print(f"hooks directory: {hookdir} (core.hooksPath)")
-    for name, cmd in HOOKS.items():
+    for name in HOOKS:
         f = hookdir / name
         text = f.read_bytes().decode("utf-8", "replace") if f.is_file() else None
         if text is None:
             state = paint("not installed", "dim") + " (install with 'git filesync hooks install')"
-        elif hook_snippet(cmd) in text:
+        elif hook_snippet(name) in text:
             state = paint("installed", "green")
         elif any(is_our_hook_line(ln) for ln in text.splitlines()):
             state = paint("outdated", "yellow") + \
@@ -7221,15 +7286,21 @@ def cmd_hooks(repo, args):
             state = paint("hook of another tool, without our lines", "yellow") + \
                 " (add them with 'git filesync hooks install --force')"
         print(f"{name}: {state}")
+    for name in OLD_HOOKS:
+        f = hookdir / name
+        if f.is_file() and any(is_our_hook_line(ln) for ln in
+                               f.read_bytes().decode("utf-8", "replace").splitlines()):
+            print(f"{name}: {paint('outdated', 'yellow')} "
+                  "(remove with 'git filesync hooks install')")
     return EXIT_OK
 
 
 def cmd_install_hooks(repo, args):
     hookdir = hook_dir(repo, "installing into")
     hookdir.mkdir(parents=True, exist_ok=True)
-    for name, cmd in HOOKS.items():
+    for name in HOOKS:
         f = hookdir / name
-        snippet = hook_snippet(cmd)
+        snippet = hook_snippet(name)
         if f.exists():
             text = f.read_bytes().decode("utf-8", "replace")
             lines = text.splitlines(keepends=True)
@@ -7263,29 +7334,40 @@ def cmd_install_hooks(repo, args):
         f.write_bytes(("#!/bin/sh\n" + snippet).encode())
         f.chmod(0o755)
         print(f"{name}: {paint('installed', 'green')}")
+    for name in OLD_HOOKS:
+        remove_hook_lines(hookdir / name, name, " (no longer used)")
     return EXIT_OK
 
 
+def remove_hook_lines(f, name, why=""):
+    """Remove our lines from hook file f: the file itself if nothing else is
+    in it, otherwise the rest stays untouched. Says what it did; False if
+    there was nothing of ours."""
+    if not f.is_file():
+        return False
+    lines = f.read_bytes().decode("utf-8", "replace").splitlines(keepends=True)
+    rest = [ln for ln in lines if not is_our_hook_line(ln)]
+    if len(rest) == len(lines):
+        return False
+    if only_ours(rest):
+        f.unlink()
+        print(f"{name}: {paint('removed', 'green')}{why}")
+    else:
+        f.write_bytes("".join(rest).encode("utf-8"))
+        print(f"{name}: {paint('git-filesync lines removed', 'green')}{why}, rest of hook kept")
+    return True
+
+
 def cmd_uninstall_hooks(repo, args):
-    """Remove our hooks. A hook file that only contains our snippet is deleted;
-    in other hook files only our lines are removed, the rest stays untouched."""
+    """Remove our hooks, and those of older versions (OLD_HOOKS)."""
     hookdir = hook_dir(repo, "removing from")
     for name in HOOKS:
         f = hookdir / name
-        if not f.is_file():
-            print(f"{name}: {paint('not installed', 'dim')}")
-            continue
-        lines = f.read_bytes().decode("utf-8", "replace").splitlines(keepends=True)
-        rest = [ln for ln in lines if not is_our_hook_line(ln)]
-        if len(rest) == len(lines):
-            print(f"{name}: {paint('not installed', 'dim')} (existing hook left unchanged)")
-            continue
-        if only_ours(rest):
-            f.unlink()
-            print(f"{name}: {paint('removed', 'green')}")
-        else:
-            f.write_bytes("".join(rest).encode("utf-8"))
-            print(f"{name}: {paint('git-filesync lines removed', 'green')}, rest of hook kept")
+        if not remove_hook_lines(f, name):
+            print(f"{name}: {paint('not installed', 'dim')}"
+                  + (" (existing hook left unchanged)" if f.is_file() else ""))
+    for name in OLD_HOOKS:
+        remove_hook_lines(hookdir / name, name, " (no longer used)")
     return EXIT_OK
 
 
@@ -7661,18 +7743,19 @@ def run(argv=None):
     add_command(actions, "dir", parents=[colorp], help="print the cache's directory")
 
     p = add_command(sub, "hooks", parents=[colorp],
-                    help="show, install or remove the pre-push/post-merge hooks")
+                    help="show, install or remove the pre-commit/pre-push hooks")
     actions = p.add_subparsers(dest="action", metavar="ACTION")
     a = add_command(actions, "install", parents=[colorp],
-                    help="install the hooks, or update them")
+                    help="install the hooks, or update them "
+                    "(removes the post-merge hook of older versions)")
     a.add_argument("--force", action="store_true",
                    help="add our lines to existing hooks of other tools (right after the #! line)")
     add_command(actions, "uninstall", parents=[colorp],
                 help="remove the hooks (only our lines from hooks of other tools)")
     # what the installed hooks run - not in the command list
     p = add_command(sub, "hook", parents=[colorp], help=argparse.SUPPRESS,
-                    description="Run the checks of an installed hook (called by the hooks).")
-    p.add_argument("name", choices=list(HOOKS))
+                    description="Run the check of an installed hook (called by the hooks).")
+    p.add_argument("name", choices=list(HOOKS) + list(OLD_HOOKS))
     p.add_argument("hook_args", nargs=argparse.REMAINDER, help="the hook's arguments")
 
     sub.help = argparse.SUPPRESS      # MainParser lists the commands in groups
@@ -7697,6 +7780,10 @@ def run(argv=None):
         args = ap.parse_args(["status"])
     args.extra = extra
     args.for_upstream = getattr(args, "for_upstream", False)
+    if args.cmd == "hook" and args.name in OLD_HOOKS:
+        return EXIT_OK            # a hook of an older version: nothing to do
+    if args.cmd == "hook":        # pre-commit: as cached or mapped; pre-push asks the server
+        args.no_fetch = args.name == "pre-commit"
     try:
         try:
             repo = Repo()
@@ -7720,8 +7807,6 @@ def run(argv=None):
         if args.cmd == "hooks":
             return {None: cmd_hooks, "install": cmd_install_hooks,
                     "uninstall": cmd_uninstall_hooks}[args.action](repo, args)
-        if args.cmd == "hook":
-            args.no_fetch = args.name == "post-merge"    # pre-push: online anyway
         ctx = repo.ctx = Context(args, repo)
         reading = args.cmd in ("status", "diff", "difftool", "hook", "versions") or \
             args.cmd == "source" and not args.action

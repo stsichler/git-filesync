@@ -134,7 +134,7 @@ or remove the link with `unlink`.
 By default a linked file must stay an **exact copy** of its upstream
 version. Any change, committed, staged or not, is a violation: `status` marks it
 `NOT ALLOWED: not adaptable` (`-s`: `(not adaptable!)`, `--exit-code`: 1),
-the hooks report it, and `pull` refuses the file – unless nothing would
+the commit check reports it, and `pull` refuses the file – unless nothing would
 be lost: the file as in `HEAD` again after `git restore --staged`, its
 entry already newer, or staged with `git add` after `pull -W` – `pull`
 writes it anew. Look at the change with `diff`,
@@ -240,7 +240,7 @@ Basic commands – what you need day to day:
 | [`source versions URL\|SOURCE`](#source-versions) | the tags along the branch of a source |
 | [`source map [URL\|SOURCE [DIR]]`](#source-map) | use a local checkout of upstream |
 | [`cache [ACTION]`](#cache) | the cache of upstream clones: show, list, prune, clear, print its directory |
-| [`hooks [ACTION]`](#hooks) | the hooks: show, install, remove; reminders, push check |
+| [`hooks [ACTION]`](#hooks) | the hooks: show, install, remove; commit and push check |
 
 Commands named like a Git command behave like it (`status`, `pull`,
 `diff`, `difftool`, `restore`, `add`, `rm`, `mv`; `source` like `git
@@ -1083,14 +1083,15 @@ git filesync hooks install [--force] [--color[=WHEN] | --no-color]
 git filesync hooks uninstall [--color[=WHEN] | --no-color]
 ```
 
-`hooks install` adds a `pre-push` hook (fetches) and a `post-merge` hook
-(cached state only). Both report pending syncs, errors, missing files and
-changes not allowed on stderr, and never block – unless the push check is
-set to `error`. If a hook of another tool exists, the lines to add are
-printed; `hooks install --force` puts them right after its `#!` line. With
+`hooks install` adds two hooks, each with one task: `pre-commit` checks
+what is committed ([commit check](#commit-check)), `pre-push` whether
+others can get it ([push check](#push-check)). Pending syncs are for
+`status`. If a hook of another tool exists, the lines to add are printed;
+`hooks install --force` puts them right after its `#!` line. With
 `core.hooksPath` set, the hooks go there (with a warning, as other
 repositories may share it). `hooks uninstall` removes our lines again (and
-hook files with nothing else).
+hook files with nothing else). Both also remove the `post-merge` hook of
+versions up to 0.27.0.
 
 `hooks` without an action shows the state of each hook: `installed`,
 `outdated` (run `hooks install` again), `not installed`, or a hook of
@@ -1098,9 +1099,33 @@ another tool without our lines.
 
 ```
 $ git filesync hooks
+pre-commit: installed
 pre-push: installed
-post-merge: not installed (install with 'git filesync hooks install')
 ```
+
+Both checks only warn by default, like Git with submodules:
+
+| `filesync.commitCheck`, `filesync.pushCheck` | Effect |
+|---|---|
+| `warn` (default) | report, commit or push anyway |
+| `error` | report and refuse (`--no-verify` skips the hook) |
+| `off` | no check |
+
+Any other failure, e.g. git-filesync not installed, never refuses. The
+hooks run the internal command `git filesync hook pre-commit|pre-push`.
+
+<a id="commit-check"></a>**Commit check:** `pre-commit` looks at what the
+commit takes – `.git-filesync` and the linked files as staged, not the
+working tree – and reports entries with an error of their own (e.g.
+overlapping, source missing), linked files missing, and changes to files
+not adaptable:
+
+```
+filesync: src/foo.c: modified (NOT ALLOWED: not adaptable)
+```
+
+It uses upstream as cached or [mapped](#source-map) and fetches only if
+something is missing; what can't be judged without upstream is left out.
 
 **Sharing `pre-push` with Git LFS:** git passes the refs being pushed on
 stdin, once. The git-filesync block reads them and hands them on to the
@@ -1120,28 +1145,20 @@ command -v git-lfs >/dev/null 2>&1 || { …; exit 2; }
 git lfs pre-push "$@"
 ```
 
-**Push check:** `pre-push` also reports a linked file synced to an upstream
-commit that isn't on the upstream server – typically pulled from an
-unpushed commit of a [mapped checkout](#source-map); others couldn't use it
-as their base:
+<a id="push-check"></a>**Push check:** `pre-push` reports a pushed linked
+file whose upstream commit, branch or tag isn't on the upstream server –
+typically pulled from an unpushed commit or branch of a [mapped
+checkout](#source-map); others couldn't sync it:
 
 ```
 filesync: src/foo.c: synced from upstream commit 1a2b3c4d5e6f, which is not on the server (https://github.com/owner/lib.git) - push it there first
 ```
 
-The commit must be on a branch or tag of the server (asked via the cache
-clone). Entries the remote already has were checked when they were pushed,
-so a push usually doesn't contact the upstream server at all. Like Git with
-submodules, it only warns by default:
-
-| `filesync.pushCheck` | Effect |
-|---|---|
-| `warn` (default) | report, push anyway |
-| `error` | report and refuse the push (`git push --no-verify` skips it) |
-| `off` | no check |
-
-A server that can't be reached never refuses the push. The hooks run the
-internal command `git filesync hook pre-push` / `hook post-merge`.
+The commit must be on a branch or tag of the server; asked via the cache
+clone, never a mapped checkout. Entries the remote already has were
+checked when they were pushed, so a push usually doesn't contact the
+upstream server at all. A server that can't be reached never refuses the
+push.
 
 ## Further topics
 
@@ -1163,7 +1180,7 @@ file. [`source versions`](#source-versions) lists them (`--tag 'v1.*'`), or pin 
 a [pattern](#tag-patterns).
 
 Tags are taken as immutable, as Git does: once a tag is in the cache,
-`status` and the hooks fetch nothing for it (a tag moved on the server is
+`status` fetches nothing for it (a tag moved on the server is
 noticed only with the next fetch for another reason). With a [mapped
 checkout](#source-map), the tag there is used.
 
@@ -1232,7 +1249,7 @@ commit that removed it:
   it: the new path goes into the entry, adaptations are merged, and the
   message notes the rename.
 - **deleted**: `deleted:    src/foo.c  (upstream, by 1a2b3c4)`, short
-  format `X`, counted by `--exit-code` and the hooks. `pull` refuses: keep
+  format `X`, counted by `--exit-code`. `pull` refuses: keep
   the file as your own (`unlink`), or delete it too (`rm`); `pull --commit`
   still syncs to a revision that has it.
 
